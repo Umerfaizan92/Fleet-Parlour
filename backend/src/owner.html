@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fleet Parlour | Private enquiries</title>
+<style>
+body{font:16px/1.5 system-ui;color:#132436;background:#f4f7fa;margin:1em auto;padding:0 1em;max-width:50rem}
+button,input{font:inherit;padding:.65em;border:1px solid #bbc9d5;border-radius:.5em;margin:4px 0;max-width:100%;box-sizing:border-box}
+button{background:#123552;color:white;cursor:pointer}
+section button{display:block;width:100%;text-align:left}
+pre{font:inherit;background:white;padding:1em;white-space:pre-wrap;overflow-wrap:anywhere}
+</style>
+<h1>Fleet Parlour enquiries</h1>
+<form id="login" method="post">
+<label>Owner key <input type="password" required autocomplete="off"></label>
+<button>Open</button>
+</form>
+<button hidden id="lock">Lock</button>
+<p role="status"></p>
+<section></section>
+<script src="/owner.js" defer></script>
+</html>

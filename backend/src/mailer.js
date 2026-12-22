@@ -1,26 +1,29 @@
-import fs from 'fs/promises';
 import { Resend } from 'resend';
 
-function configured(env) {
-  return Boolean(
-    env.RESEND_API_KEY &&
-    env.NOTIFY_TO
-  );
+// Budget includes base64 line breaks, MIME headers and room for provider formatting.
+export async function previews(files, budget = 12000000) {
+  const attachments = [];
+  try {
+    const { default: sharp } = await import('sharp');
+    for (const [index, file] of files.entries()) {
+      if (!file) continue;
+      try {
+        const input = sharp(file, {limitInputPixels: 50000000});
+        if (!['jpeg','png','webp','heif'].includes((await input.metadata()).format)) continue;
+        const bytes = await input.rotate().resize(1440,1440,{fit:'inside',withoutEnlargement:true})
+          .jpeg({quality:76}).toBuffer();
+        const encoded = 4*Math.ceil(bytes.length/3);
+        const cost = encoded + 2*Math.ceil(encoded/76) + 2048;
+        if (cost>budget) continue;
+        budget -= cost;
+        attachments.push({filename:'photo-'+(index+1)+'.jpg',content:bytes.toString('base64')});
+      } catch { /* Unreadable or unsupported original stays on disk. */ }
+    }
+  } catch { /* Missing native codec must not block the text. */ }
+  return attachments;
 }
 
-export async function sendEnquiryNotification(env, enquiry, files = []) {
-  if (!configured(env)) {
-    return {
-      sent: false,
-      reason: 'resend_not_configured'
-    };
-  }
-
-  const resend = new Resend(env.RESEND_API_KEY);
-
-  // IMPORTANT:
-  // This reference comes directly from server.js.
-  // We do NOT generate a different reference here.
+export async function buildMessage(env, enquiry, files, textOnly) {
   const referenceCode =
     enquiry.reference_code ||
     `FP-${String(enquiry.id)
@@ -73,41 +76,21 @@ export async function sendEnquiryNotification(env, enquiry, files = []) {
     `Internal ID: ${enquiry.id}`
   ].join('\n');
 
-  // Convert uploaded photos/files to a format Resend can send.
-  const attachments = await Promise.all(
-    files.map(async (file) => ({
-      filename: file.originalname,
-      content: await fs.readFile(file.path)
-    }))
-  );
 
-  const { data, error } = await resend.emails.send({
-    from:
-      env.NOTIFY_FROM ||
-      'Fleet Parlour Website <quotes@fleetparlour.com.au>',
-
-    to: [env.NOTIFY_TO],
-
-    // When you click Reply, it replies directly to the customer.
-    replyTo: enquiry.email,
-
-    subject:
-      `[${referenceCode}] New Quote Enquiry — ${enquiry.full_name} — ${enquiry.service_required}`,
-
-    text,
-
-    attachments
-  });
-
-  if (error) {
-    throw new Error(
-      `Resend email failed: ${error.message || JSON.stringify(error)}`
-    );
-  }
-
+  const attachments = textOnly ? [] : await previews(files,12000000-4*Buffer.byteLength(text)-65536);
   return {
-    sent: true,
-    reference_code: referenceCode,
-    email_id: data?.id || null
+    from: env.NOTIFY_FROM || 'Fleet Parlour Website <quotes@fleetparlour.com.au>',
+    to: [env.NOTIFY_TO],
+    replyTo: enquiry.email,
+    subject: `[${referenceCode}] New Quote Enquiry — ${enquiry.full_name} — ${enquiry.service_required}`.replace(/[\r\n]/g,' '),
+    text: text + '\nPhoto previews: ' + attachments.length + '/' + files.length +
+      '. Check the private enquiry record for originals.',
+    ...(attachments.length ? {attachments} : {})
   };
+}
+
+export function deliver(env, message, idempotencyKey) {
+  return new Resend(env.RESEND_API_KEY).emails.send(message,{
+    idempotencyKey, signal: AbortSignal.timeout(30000)
+  });
 }

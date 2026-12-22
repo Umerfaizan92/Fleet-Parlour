@@ -10,7 +10,7 @@ import rateLimit from 'express-rate-limit';
 import multer from 'multer';
 import { z } from 'zod';
 import { createDb } from './db.js';
-import { sendEnquiryNotification } from './mailer.js';
+import { startWorker, original } from './notifications.js';
 import { createSocialStatsService } from './social-stats.js';
 import { publicAssetsOnly } from './public-assets.js';
 
@@ -396,6 +396,9 @@ async function ensureTikTokAccessToken() {
 const app = express();
 
 app.set('trust proxy', 1);
+const tick = startWorker(db, env, uploadRoot);
+setInterval(tick, 5000).unref();
+
 
 app.use(
   helmet({
@@ -473,6 +476,21 @@ app.use(
     }
   })
 );
+
+app.use('/api/admin', (req,res,next) => {
+  res.set('Cache-Control','private, no-store');
+  res.set('Cross-Origin-Resource-Policy','same-origin');
+  if (req.get('origin') && req.get('origin') !== 'https://' + req.get('host')) {
+    return res.sendStatus(403);
+  }
+  next();
+});
+
+app.get(['/owner','/owner.js'], (req,res) => {
+  res.set('Cache-Control','no-store');
+  res.set('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
+  res.sendFile(path.join(__dirname,req.path==='/owner.js' ? 'owner.js':'owner.html'));
+});
 
 app.use(
   cors({
@@ -1415,48 +1433,16 @@ app.post(
                   createdAt
                 );
               }
+              db.prepare('INSERT INTO notification_jobs(enquiry_id) VALUES (?)').run(id);
             }
           );
 
+        let committed = false;
         try {
-
           transaction();
-
-          const mail =
-            await sendEnquiryNotification(
-              env,
-              {
-                id,
-
-                reference_code:
-                  referenceCode,
-
-                ...e
-              },
-
-              req.files
-            )
-            .catch(
-              err => ({
-                sent: false,
-                reason:
-                  err.message
-              })
-            );
-
-          console.log(
-            `[enquiry] Saved ${id} with ${req.files.length} photo(s). Email: ${
-              mail.sent === true
-                ? 'sent'
-                : 'not sent (' +
-                  (
-                    mail.reason ||
-                    'unknown'
-                  ) +
-                  ')'
-            }`
-          );
-
+          committed = true;
+          console.log(`[enquiry] Saved ${id} with ${req.files.length} photo(s). Email: queued`);
+          setImmediate(tick);
           return res
             .status(201)
             .json({
@@ -1469,19 +1455,15 @@ app.post(
               reference_code:
                 referenceCode,
 
-              email_notification:
-                mail.sent === true
+              email_notification: false,
+              notification_status: 'queued'
             });
 
         } catch (err) {
 
-          cleanupUploaded(
-            req.files
-          );
-
-          console.error(
-            err
-          );
+          if (!committed) cleanupUploaded(req.files);
+          console.error('[enquiry] Request interrupted', id);
+          if (res.headersSent) return;
 
           return res
             .status(500)
@@ -1573,12 +1555,12 @@ app.get(
 
     const rows =
       db.prepare(`
-        SELECT *
-        FROM enquiries
-        ORDER BY created_at DESC
-        LIMIT 200
+        SELECT e.*, j.state AS notification_status, j.reason, j.attempts
+        FROM enquiries e LEFT JOIN notification_jobs j ON j.enquiry_id=e.id
+        ORDER BY e.created_at DESC, e.id
+        LIMIT 200 OFFSET ?
       `)
-      .all();
+      .all(/^\d{1,8}$/.test(req.query.offset) ? Number(req.query.offset) : 0);
 
     res.json({
       ok: true,
@@ -1632,6 +1614,7 @@ app.get(
     res.json({
       ok: true,
       enquiry,
+      notification: db.prepare('SELECT state,reason,attempts,provider_id FROM notification_jobs WHERE enquiry_id=?').get(enquiry.id),
       photos
     });
   }
@@ -1665,32 +1648,11 @@ app.get(
         });
     }
 
-    const full =
-      path.join(
-        uploadRoot,
-        photo.relative_path
-      );
-
-    if (
-      !fs.existsSync(full)
-    ) {
-
-      return res
-        .status(404)
-        .json({
-          ok: false,
-          error:
-            'File missing'
-        });
-    }
-
-    res
-      .type(
-        photo.mime_type
-      )
-      .sendFile(
-        full
-      );
+    const full = original(uploadRoot, photo);
+    if (!full) return res.sendStatus(404);
+    res.set('Content-Disposition','attachment; filename="photo-' + photo.id + '.' +
+      ({'image/jpeg':'jpg','image/png':'png','image/webp':'webp','image/heic':'heic','image/heif':'heif'}[photo.mime_type] || 'bin') + '"');
+    res.type('application/octet-stream').sendFile(full);
   }
 );
 
@@ -1717,3 +1679,13 @@ app.listen(
     );
   }
 );
+
+// Explicit per-record recovery only after checking provider evidence.
+app.post('/api/admin/enquiries/:id/recover', requireAdmin, (req,res) => {
+  if (req.body?.confirmed_unsent !== true) return res.sendStatus(400);
+  const result = db.prepare(`UPDATE notification_jobs SET state='pending', due=0
+    WHERE enquiry_id=? AND state='historical_unknown' AND attempts=0`).run(req.params.id);
+  if (!result.changes) return res.sendStatus(409);
+  setImmediate(tick);
+  res.sendStatus(202);
+});

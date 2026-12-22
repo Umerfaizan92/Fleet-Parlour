@@ -68,5 +68,21 @@ export function createDb(databasePath) {
     updateRef.run(`FP-${compact}`, row.id);
   }
 
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS notification_jobs (
+      enquiry_id TEXT PRIMARY KEY REFERENCES enquiries(id),
+      state TEXT NOT NULL DEFAULT 'pending',
+      attempts INTEGER NOT NULL DEFAULT 0,
+      due INTEGER NOT NULL DEFAULT 0,
+      started INTEGER,
+      mode INTEGER NOT NULL DEFAULT 0,
+      digest TEXT,
+      reason TEXT,
+      provider_id TEXT
+    );
+    CREATE INDEX IF NOT EXISTS notification_due ON notification_jobs(state,due);
+    INSERT OR IGNORE INTO notification_jobs(enquiry_id,state)
+      SELECT id,'historical_unknown' FROM enquiries;
+  `);
   return db;
 }
